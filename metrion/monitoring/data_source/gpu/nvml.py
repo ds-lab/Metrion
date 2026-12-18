@@ -83,6 +83,8 @@ class NVMLDataSource(DataSource):
         self._handles: dict[str, Any] = {}
         self._last_seen: dict[str, int] = {}
         self._timing_registered = False
+        # GPUs whose missing energy was already logged; the source reads every second.
+        self._energy_warned: set[str] = set()
         self._logical_entity_registry = LogicalEntityRegistry.get_instance()
 
         try:
@@ -221,8 +223,12 @@ class NVMLDataSource(DataSource):
                         start_ts=datetime.now(UTC),
                     )
                 )
-            except (pynvml.NVMLError, KeyError):
+            except KeyError:
                 pass
+            except pynvml.NVMLError as e:
+                if gpu.uuid not in self._energy_warned:
+                    self._energy_warned.add(gpu.uuid)
+                    logger.warning(f"Could not read the energy of GPU {gpu.uuid}, it is missing from the result: {e}")
 
         if not self._timing_registered:
             ctx = TimingContext(

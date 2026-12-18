@@ -3,7 +3,9 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import pynvml
 import pytest
+from loguru import logger
 
 from metrion.entity.gpu import GPU
 from metrion.metric import (
@@ -264,3 +266,40 @@ class TestPowerMetricsRegistration:
         assert GPU_DEVICE_TOTAL_POWER_AVERAGE in data_source._metric_lookup
         assert data_source._metric_lookup[GPU_DEVICE_TOTAL_POWER_INSTANT] == data_source._read_device_power
         assert data_source._metric_lookup[GPU_DEVICE_TOTAL_POWER_AVERAGE] == data_source._read_device_power
+
+
+def test_a_gpu_without_an_energy_reading_is_logged_once(monkeypatch):
+    gpus = [
+        GPU(
+            manufacturer="NVIDIA",
+            model="Test",
+            serial_number="SN",
+            uuid=uuid,
+            pci_id="0000:00:01.0",
+            idle_power=25.0,
+            max_power=150.0,
+            compute_capability_major=5,
+            compute_capability_minor=0,
+        )
+        for uuid in ("GPU-without", "GPU-with")
+    ]
+
+    def energy(handle):
+        if handle == "GPU-without":
+            raise pynvml.NVMLError(pynvml.NVML_ERROR_NOT_SUPPORTED)
+        return 5000
+
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByUUID", lambda uuid: uuid)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetTotalEnergyConsumption", energy)
+    messages = []
+    sink = logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        source = NVMLDataSource(gpus)
+        records = [source._read_device_energy_consumption() for _ in range(3)]
+    finally:
+        logger.remove(sink)
+
+    assert [[m.value for m in record.measurements] for record in records] == [[5.0]] * 3
+    assert len(messages) == 1
+    assert "GPU-without" in messages[0]
