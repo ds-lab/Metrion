@@ -215,6 +215,32 @@ def get_energy_per_thread(
     return frames
 
 
+def get_unattributed_energy(con: duckdb.DuckDBPyConnection) -> dict[str, tuple[float, float]]:
+    """Energy the counters measured but no thread received, after get_energy_per_thread on the same connection.
+
+    Returns
+    -------
+    dict[str, tuple[float, float]]
+        Per component the unattributed and the measured energy in joules. Components without a
+        measurement are left out.
+    """
+    energy = {}
+    for component, intervals, threads in (
+        ("cpu", "energy_interval_pkg_tmp", "total_energy_per_thread_view"),
+        ("dram", "energy_interval_dram_tmp", "dram_energy_per_thread_view"),
+        ("gpu", "energy_interval_gpu_tmp", "gpu_energy_per_thread_view"),
+    ):
+        measured = con.execute(f"SELECT sum(energy_j) FROM {intervals}").fetchone()[0]
+        if not measured:
+            continue
+        attributed = con.execute(
+            f"SELECT coalesce(sum(total_energy_j), 0) FROM {threads} WHERE logical_entity_id IS NOT NULL"
+        ).fetchone()[0]
+        # Rounding can leave the sum of the threads slightly above the counter.
+        energy[component] = max(measured - attributed, 0.0), measured
+    return energy
+
+
 def execute_queries(
     engine: Engine, start_time: datetime.datetime, end_time: datetime.datetime, filter: str = "", force: bool = False
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame] | None:

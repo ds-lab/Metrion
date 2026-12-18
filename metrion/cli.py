@@ -168,7 +168,7 @@ def analyze(
     logger.remove()
     logger.add(sys.stderr, level="WARNING")
 
-    rows, threads = load(path, start, end)
+    rows, threads, unattributed = load(path, start, end)
     procs = processes(threads)
     selected = select(rows, procs, cmdline, pid_list, cgroup)
     if cmdline is not None:
@@ -184,7 +184,7 @@ def analyze(
         raise typer.Exit(1)
 
     table = summarize(selected, procs, cgroup is not None)
-    print_report(rows, selected, table, label, unit)
+    print_report(rows, selected, table, label, unit, unattributed=unattributed)
     if csv is not None:
         csv.mkdir(parents=True, exist_ok=True)
         table.write_csv(csv / "table.csv")
