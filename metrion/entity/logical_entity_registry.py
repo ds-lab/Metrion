@@ -513,6 +513,17 @@ class LogicalEntityRegistry:
 
         self._store_entity(entity, row["tid"], row["tid_start_time"])
 
+    def _event_key(self, row: dict[str, Any]) -> tuple[int, int]:
+        """Key of the thread an EXEC or RENAME is about.
+
+        BPF reports start 0 for a thread it never saw start, i.e. one that ran before the agent. The /proc
+        scan knows its start, and no other thread can hold the tid while that one is alive.
+        """
+        tid, start_ns = row["tid"], row["tid_start_time"]
+        if start_ns == 0 and self._starts_by_tid.get(tid):
+            start_ns = self._starts_by_tid[tid][-1]
+        return tid, start_ns
+
     def _update_exec(self, row: dict[str, Any]) -> None:
         """
         EXEC: Update existing entity or migrate from old_tid.
@@ -523,7 +534,7 @@ class LogicalEntityRegistry:
         tid_start_ns = row["tid_start_time"]
 
         # Try to find entity by new tid first
-        key = (tid, tid_start_ns)
+        key = self._event_key(row)
         entity = self._entities.get(key)
 
         # If not found and old_tid differs, look up by old_tid and migrate
@@ -560,11 +571,8 @@ class LogicalEntityRegistry:
         """
         RENAME: update comm only (cmdline does NOT change). Identify entity via (tid, tid_start_time) key.
         """
-        tid = row["tid"]
-        tid_start_ns = row["tid_start_time"]
-
         # Prefer exact match to avoid PID reuse confusion
-        key = (tid, tid_start_ns)
+        key = self._event_key(row)
         entity = self._entities.get(key)
 
         # Fallback: latest entity for tid

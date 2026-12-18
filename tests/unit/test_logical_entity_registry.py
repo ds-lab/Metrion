@@ -12,7 +12,7 @@ from metrion.util import write_temp_ipc
 
 ler = pytest.importorskip("metrion.entity.logical_entity_registry", reason="needs the built metrion_rust extension")
 
-NEW, EXEC, EXIT = 1, 2, 4
+NEW, EXEC, RENAME, EXIT = 1, 2, 3, 4
 START_NS = 8_120_000_000_000
 
 
@@ -87,6 +87,23 @@ def test_an_exec_after_the_report_is_reported_again(registry):
     assert first == ["bash"]
     assert unchanged == [], "nothing changed, so nothing is reported"
     assert after_exec == ["python3"]
+
+
+@pytest.mark.parametrize("event_type", [EXEC, RENAME])
+def test_a_process_older_than_the_agent_keeps_its_entity(registry, event_type):
+    """BPF never saw it start and reports start 0; that must not add a second entity for the same process."""
+    _deliver(registry, [_event(NEW, 4711, "bash", "/bin/bash")])  # stands in for the /proc scan
+    registry.update()
+    before = registry._get_latest_entity(4711).id
+
+    event = _event(event_type, 4711, "python3", "python3 train.py") | {"tid_start_time": 0, "tgid_start_time": 0}
+    _deliver(registry, [event])
+    registry.update()
+
+    (entity,) = registry._entities.values()
+    assert entity.id == before
+    assert (entity.executable_name, entity.cmdline) == ("python3", "python3 train.py")
+    assert entity.native_parent_pid == 3000
 
 
 def test_the_cgroup_map_is_walked_only_for_an_id_it_does_not_know(registry, monkeypatch):

@@ -41,6 +41,9 @@ SELECT
     user_id,
     group_id
 FROM logical_entity
+-- A fixed order, as processes() takes the first name of a PID. Recordings before the fix of EXEC for
+-- processes older than the agent hold a second entity for them, which starts at boot and has no energy.
+ORDER BY start_time DESC NULLS LAST, id
 """
 
 
@@ -63,7 +66,9 @@ def load(path: Path, start: datetime | None, end: datetime | None) -> tuple[pl.D
     """
     if path.is_dir() and any(path.glob("part-*.parquet")):
         rows = pl.read_parquet(path / "part-*.parquet")
-        threads = rows.select("logical_entity_id", *IDENTITY_COLUMNS).unique("logical_entity_id")
+        threads = rows.select("logical_entity_id", *IDENTITY_COLUMNS).unique(
+            "logical_entity_id", keep="last", maintain_order=True
+        )
     else:
         if path.is_dir():
             path = ensure_duckdb(path)
@@ -71,7 +76,7 @@ def load(path: Path, start: datetime | None, end: datetime | None) -> tuple[pl.D
         # Read only: the tables the attribution builds stay in memory, and the file may belong to root.
         con.execute(f"ATTACH '{path}' AS run (READ_ONLY)")
         con.execute("SET search_path = 'memory.main,run.main'")
-        threads = con.sql(THREADS_SQL).pl().unique("logical_entity_id")
+        threads = con.sql(THREADS_SQL).pl().unique("logical_entity_id", keep="first", maintain_order=True)
         per_thread = get_energy_per_thread(con, start or datetime(1970, 1, 1), end or datetime(9999, 1, 1))
         rows = to_wide(per_thread, WINDOW_S).join(threads, on="logical_entity_id", how="left")
 
@@ -85,7 +90,7 @@ def load(path: Path, start: datetime | None, end: datetime | None) -> tuple[pl.D
 def processes(threads: pl.DataFrame) -> pl.DataFrame:
     """One row per process with its parent, name, command line and cgroup, taken from its main thread."""
     return (
-        threads.sort(pl.col("native_thread_id") != pl.col("native_pid"))
+        threads.sort(pl.col("native_thread_id") != pl.col("native_pid"), maintain_order=True)
         .group_by("native_pid", maintain_order=True)
         .agg(
             # Every other thread names its own process as creator.
