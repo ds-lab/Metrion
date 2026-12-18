@@ -236,3 +236,22 @@ def test_a_device_the_calibration_does_not_know_stops_the_discovery(monkeypatch)
 
     with pytest.raises(CalibrationError):
         HardwareTreeBuilder().import_hardware_module("bare_metal", "linux", "cpu", {})
+
+
+def test_a_gpu_without_an_energy_counter_has_no_value(monkeypatch, tmp_path):
+    import pynvml
+
+    def energy(handle):
+        if handle == 0:
+            raise pynvml.NVMLError(pynvml.NVML_ERROR_NOT_SUPPORTED)
+        return 5000
+
+    monkeypatch.setattr(calibration, "RAPL", tmp_path)
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: 2)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda index: index)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetUUID", lambda handle: f"GPU-{handle}")
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetTotalEnergyConsumption", energy)
+
+    assert calibration.read_counters() == {("gpu", "GPU-0"): (None, None, 1e3), ("gpu", "GPU-1"): (5000, None, 1e3)}
