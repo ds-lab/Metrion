@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 
+import duckdb
 import polars as pl
 import pytest
 from rich.console import Console
@@ -120,6 +121,26 @@ def test_the_table_has_one_row_per_cgroup():
         ("/system.slice/run.scope", 2, 3, pytest.approx(28.0)),
         ("/system.slice/nginx.service", 1, 1, pytest.approx(2.0)),
     ]
+
+
+@pytest.mark.parametrize("order", ["ASC", "DESC"])
+def test_the_threads_do_not_depend_on_the_order_they_are_stored_in(order):
+    """A PID can have several entities, e.g. once reused; the latest names the process."""
+    con = duckdb.connect()
+    con.execute(
+        f"""
+        CREATE TABLE logical_entity AS
+        SELECT i::VARCHAR AS id, 200 AS native_pid, 200 AS native_thread_id, 1 AS native_parent_pid,
+            'run' || i AS executable_name, 'run' || i AS cmdline, NULL::VARCHAR AS resource_group_name,
+            0 AS user_id, 0 AS group_id, TIMESTAMP '2026-09-29 12:00:00' + INTERVAL 1 SECOND * i AS start_time
+        FROM range(5) AS t(i)
+        ORDER BY i {order}
+        """
+    )
+
+    procs = report.processes(con.sql(report.THREADS_SQL).pl())
+
+    assert procs["name"].to_list() == ["run4"]
 
 
 def test_a_live_result_directory_is_read_as_it_is(tmp_path):
