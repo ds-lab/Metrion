@@ -144,6 +144,8 @@ Energy by process, largest first
 - Components without energy (here DRAM, as this CPU has no DRAM counter, and the GPU) are left
   out. Columns that do not fit the terminal are dropped; `--csv` always has all of them.
 
+To compare two versions of a program, see [Comparing measurements](docs/measuring.md).
+
 ## Calibration
 
 The idle power is the part of the energy that is drawn whether anything runs or not. METRION
