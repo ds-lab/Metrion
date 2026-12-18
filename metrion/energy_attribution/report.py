@@ -11,13 +11,15 @@ from rich.panel import Panel
 from rich.table import Table
 
 from metrion.data_storage.parquet_to_duckdb import ensure_duckdb
-from metrion.energy_attribution.sql_attribution import get_energy_per_thread
+from metrion.energy_attribution.sql_attribution import get_energy_per_thread, get_unattributed_energy
 from metrion.energy_attribution.wide_result import ENERGY_COLUMNS, IDENTITY_COLUMNS, to_wide
 
 COMPONENTS = ["cpu", "dram", "gpu"]
 PARTS = [f"{component}_{part}_j" for component in COMPONENTS for part in ("idle", "dynamic")]
 TOTALS = [f"{component}_total_j" for component in COMPONENTS]
 
+# Share of a component's energy that may stay unattributed without a note in the report.
+UNATTRIBUTED_NOTE = 0.01
 # The grid a database run is attributed on; --start and --end cut on it.
 WINDOW_S = 1.0
 # Rows the terminal shows, the rest is summed up in one line.
@@ -44,8 +46,10 @@ FROM logical_entity
 """
 
 
-def load(path: Path, start: datetime | None, end: datetime | None) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Energy per window and thread, and every thread the run knows.
+def load(
+    path: Path, start: datetime | None, end: datetime | None
+) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, tuple[float, float]]]:
+    """Energy per window and thread, every thread the run knows, and the energy no thread received.
 
     Parameters
     ----------
@@ -57,13 +61,15 @@ def load(path: Path, start: datetime | None, end: datetime | None) -> tuple[pl.D
 
     Returns
     -------
-    tuple[pl.DataFrame, pl.DataFrame]
+    tuple[pl.DataFrame, pl.DataFrame, dict[str, tuple[float, float]]]
         Rows in the schema of the live result stream, and the identity of every thread. A live
-        result only knows the threads that received energy.
+        result only knows the threads that received energy. Last, per component, the unattributed
+        and the measured energy in joules; empty for a live result, which does not hold the counters.
     """
     if path.is_dir() and any(path.glob("part-*.parquet")):
         rows = pl.read_parquet(path / "part-*.parquet")
         threads = rows.select("logical_entity_id", *IDENTITY_COLUMNS).unique("logical_entity_id")
+        unattributed = {}
     else:
         if path.is_dir():
             path = ensure_duckdb(path)
@@ -73,13 +79,15 @@ def load(path: Path, start: datetime | None, end: datetime | None) -> tuple[pl.D
         con.execute("SET search_path = 'memory.main,run.main'")
         threads = con.sql(THREADS_SQL).pl().unique("logical_entity_id")
         per_thread = get_energy_per_thread(con, start or datetime(1970, 1, 1), end or datetime(9999, 1, 1))
+        unattributed = get_unattributed_energy(con)
         rows = to_wide(per_thread, WINDOW_S).join(threads, on="logical_entity_id", how="left")
 
     if start is not None:
         rows = rows.filter(pl.col("window_start") >= start)
     if end is not None:
         rows = rows.filter(pl.col("window_start") < end)
-    return rows.select("window_start", "window_end", "logical_entity_id", *IDENTITY_COLUMNS, *ENERGY_COLUMNS), threads
+    rows = rows.select("window_start", "window_end", "logical_entity_id", *IDENTITY_COLUMNS, *ENERGY_COLUMNS)
+    return rows, threads, unattributed
 
 
 def processes(threads: pl.DataFrame) -> pl.DataFrame:
@@ -153,6 +161,7 @@ def print_report(
     label: str,
     unit: Literal["J", "Wh"] = "J",
     console: Console | None = None,
+    unattributed: dict[str, tuple[float, float]] | None = None,
 ) -> None:
     console = console or Console()
     run_start, run_end = rows["window_start"].min(), rows["window_end"].max()
@@ -178,8 +187,28 @@ def print_report(
     console.print(_component_table(rows, selected, table, unit))
     console.print("idle  the selection's share of what the machine draws doing nothing", style="dim")
     console.print("dyn   what its work added on top", style="dim")
+    for note in _unattributed_notes(unattributed or {}, rows, unit):
+        console.print(note, style="yellow")
     console.print()
     console.print(_energy_table(table, unit, console.width))
+
+
+def _unattributed_notes(
+    unattributed: dict[str, tuple[float, float]], rows: pl.DataFrame, unit: Literal["J", "Wh"]
+) -> list[str]:
+    """One line per component of which a noticeable part of the energy reached no process."""
+    notes = []
+    for component, (missing, measured) in unattributed.items():
+        if missing <= UNATTRIBUTED_NOTE * measured:
+            continue
+        note = (
+            f"{component.upper()}: {_amount(missing, unit, True)} of the {_amount(measured, unit, True)} "
+            "measured in the run are not attributed to any process."
+        )
+        if component == "dram" and not rows["dram_dynamic_j"].sum():
+            note += " DRAM dyn needs the CPU_CORE_PID_MEM_LOAD_L3_MISS_* metrics."
+        notes.append(note)
+    return notes
 
 
 def _component_table(

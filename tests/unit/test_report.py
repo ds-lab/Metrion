@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 
+import duckdb
 import polars as pl
 import pytest
 from rich.console import Console
@@ -7,6 +8,7 @@ from typer.testing import CliRunner
 
 from metrion.cli import app
 from metrion.energy_attribution import report
+from metrion.energy_attribution.sql_attribution import get_unattributed_energy
 from metrion.energy_attribution.wide_result import ENERGY_COLUMNS, IDENTITY_COLUMNS
 
 T0 = datetime(2026, 9, 29, 12, 0, 0)
@@ -125,10 +127,11 @@ def test_the_table_has_one_row_per_cgroup():
 def test_a_live_result_directory_is_read_as_it_is(tmp_path):
     _rows(ENERGY, seconds=4).write_parquet(tmp_path / "part-00000.parquet")
 
-    rows, threads = report.load(tmp_path, T0 + timedelta(seconds=1), T0 + timedelta(seconds=3))
+    rows, threads, unattributed = report.load(tmp_path, T0 + timedelta(seconds=1), T0 + timedelta(seconds=3))
 
     assert rows["window_start"].unique().sort().to_list() == [T0 + timedelta(seconds=1), T0 + timedelta(seconds=2)]
     assert threads.height == len(ENERGY)
+    assert unattributed == {}, "a live result does not hold the counters"
 
 
 def _printed(rows, selected, table, label, width) -> str:
@@ -214,3 +217,36 @@ def test_the_summary_names_the_unit_and_the_share_of_the_run():
     assert "idle [J]" in text and "total [J]" in text
     assert "of the run" in text
     assert "6.7%" in text, "2 J of 30 J"
+
+
+def _report_with(unattributed) -> str:
+    rows, procs = _rows(ENERGY), report.processes(_threads())
+    console = Console(width=200, record=True)
+    table = report.summarize(rows, procs, False)
+    report.print_report(rows, rows, table, "all processes", console=console, unattributed=unattributed)
+    return console.export_text()
+
+
+def test_energy_no_process_received_is_named():
+    text = _report_with({"cpu": (0.1, 30.1), "dram": (6.1, 54.5)})
+
+    assert "DRAM: 6.1 J of the 54.5 J measured in the run are not attributed to any process." in text
+    assert "CPU_CORE_PID_MEM_LOAD_L3_MISS_*" in text, "says what is missing for DRAM dyn"
+    assert "CPU: " not in text, "a rounding difference is not worth a line"
+
+
+def test_the_unattributed_energy_is_the_counter_minus_the_threads():
+    con = duckdb.connect()
+    for intervals, threads, measured, received in (
+        ("energy_interval_pkg_tmp", "total_energy_per_thread_view", [10.0, 20.0], [("a", 30.0)]),
+        ("energy_interval_dram_tmp", "dram_energy_per_thread_view", [4.0, 5.0], [("a", 5.0), ("b", 1.0), (None, 2.0)]),
+        ("energy_interval_gpu_tmp", "gpu_energy_per_thread_view", [], []),
+    ):
+        con.execute(f"CREATE TABLE {intervals} (energy_j DOUBLE)")
+        con.execute(f"CREATE TABLE {threads} (logical_entity_id VARCHAR, total_energy_j DOUBLE)")
+        for value in measured:
+            con.execute(f"INSERT INTO {intervals} VALUES (?)", [value])
+        for row in received:
+            con.execute(f"INSERT INTO {threads} VALUES (?, ?)", row)
+
+    assert get_unattributed_energy(con) == {"cpu": (0.0, 30.0), "dram": (pytest.approx(3.0), 9.0)}
