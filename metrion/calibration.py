@@ -220,7 +220,7 @@ def read_counters() -> dict[tuple[str, str], tuple[int | None, int | None, float
     """Every energy counter: (component, device) to (value, value it wraps at, units per joule).
 
     CPU and DRAM are keyed by RAPL package number, a package without a DRAM domain has value None.
-    GPUs are keyed by UUID.
+    GPUs are keyed by UUID, one without an energy counter has value None.
     """
     counters = {}
     for package in sorted(RAPL.glob("intel-rapl:[0-9]*")):
@@ -241,12 +241,12 @@ def read_counters() -> dict[tuple[str, str], tuple[int | None, int | None, float
     try:
         for index in range(pynvml.nvmlDeviceGetCount()):
             handle = pynvml.nvmlDeviceGetHandleByIndex(index)
-            # Millijoules since the driver was loaded; 64 bits do not wrap.
-            counters["gpu", pynvml.nvmlDeviceGetUUID(handle)] = (
-                pynvml.nvmlDeviceGetTotalEnergyConsumption(handle),
-                None,
-                1e3,
-            )
+            try:
+                # Millijoules since the driver was loaded; 64 bits do not wrap.
+                energy = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+            except pynvml.NVMLError_NotSupported:
+                energy = None
+            counters["gpu", pynvml.nvmlDeviceGetUUID(handle)] = (energy, None, 1e3)
     finally:
         pynvml.nvmlShutdown()
     return counters
